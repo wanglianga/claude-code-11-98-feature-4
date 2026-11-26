@@ -9,6 +9,7 @@ import com.example.fabdispatch.domain.Furnace;
 import com.example.fabdispatch.domain.Lot;
 import com.example.fabdispatch.domain.Recipe;
 import com.example.fabdispatch.domain.RouteStep;
+import com.example.fabdispatch.recert.RecertificationService;
 import com.example.fabdispatch.todo.TodoService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -38,10 +39,12 @@ public class SchedulingService {
     private final TodoService todoService;
     private final Ids ids;
     private final ObjectMapper objectMapper;
+    private final RecertificationService recertification;
     private final int defaultHorizonHours;
 
     public SchedulingService(MasterDataDao dao, SchedulePlanner planner, RunQueries runQueries,
                              TodoService todoService, Ids ids, ObjectMapper objectMapper,
+                             RecertificationService recertification,
                              @Value("${app.scheduling.default-horizon-hours:72}") int horizon) {
         this.dao = dao;
         this.planner = planner;
@@ -49,6 +52,7 @@ public class SchedulingService {
         this.todoService = todoService;
         this.ids = ids;
         this.objectMapper = objectMapper;
+        this.recertification = recertification;
         this.defaultHorizonHours = horizon;
     }
 
@@ -154,7 +158,7 @@ public class SchedulingService {
             throw ApiException.badRequest("EMPTY_CONFIRMATION",
                     "确认内容为空：请传 runs，或传已存在的 trialNo");
         }
-        List<String> runNos = confirmSpecs(specs, req.note(), actor);
+        List<String> runNos = confirmSpecs(specs, req.note(), actor, req.certificateNo());
         return Map.of(
                 "confirmed", true,
                 "runNos", runNos,
@@ -197,7 +201,7 @@ public class SchedulingService {
      * 保证并发事务加锁顺序一致、无死锁；随后逐炉做资格/冲突复核并落库。
      */
     public List<String> confirmSpecs(List<SchedulingDtos.ConfirmRunSpec> specs,
-                                     String note, Actor actor) {
+                                     String note, Actor actor, String certificateNoHint) {
         Set<String> allLotNos = new LinkedHashSet<>();
         Set<String> allFurnaceNos = new LinkedHashSet<>();
         for (var s : specs) {
@@ -237,13 +241,14 @@ public class SchedulingService {
 
         List<String> runNos = new ArrayList<>();
         for (SchedulingDtos.ConfirmRunSpec spec : specs) {
-            runNos.add(insertOneRun(spec, note, actor, lotMap, furnaceMap));
+            runNos.add(insertOneRun(spec, note, actor, lotMap, furnaceMap, certificateNoHint));
         }
         return runNos;
     }
 
     private String insertOneRun(SchedulingDtos.ConfirmRunSpec spec, String note, Actor actor,
-                                Map<String, Lot> lotMap, Map<String, Furnace> furnaceMap) {
+                                Map<String, Lot> lotMap, Map<String, Furnace> furnaceMap,
+                                String certificateNoHint) {
         Furnace furnace = furnaceMap.get(spec.furnaceNo());
         if (!furnace.enabled()) {
             throw ApiException.badRequest("FURNACE_DISABLED", "炉管已停用: " + furnace.furnaceNo());
@@ -319,7 +324,7 @@ public class SchedulingService {
         // 维护窗冲突
         var maint = dao.jdbc().queryForList(
                 "SELECT maint_no, start_at, end_at FROM maintenance_window " +
-                        "WHERE furnace_id=? AND status IN ('SCHEDULED','IN_PROGRESS') " +
+                        "WHERE furnace_id=? AND status IN ('SCHEDULED','IN_PROGRESS','REOPENED') " +
                         "AND start_at < ? AND end_at > ?",
                 furnace.id(), java.sql.Timestamp.from(end.toInstant()),
                 java.sql.Timestamp.from(start.toInstant()));
@@ -330,16 +335,20 @@ public class SchedulingService {
                     "FURNACE", furnace.furnaceNo());
         }
 
+        // 维修后再认证：受限机台必须引用/解析到当前有效放行凭证；NOT_REQUIRED 新机台返回 null
+        String certificateNo = recertification.requireCertNoForConfirm(furnace.id(), certificateNoHint);
+
         String qualToken = qualToken(furnace, specLots);
         String runNo = ids.next("RUN");
         dao.jdbc().update(
                 "INSERT INTO furnace_run(run_no, furnace_id, recipe_code, planned_start, planned_end, " +
-                        "status, strategy, scheduler_actor_no, scheduler_name, confirmed_at, qual_token, note) " +
-                        "VALUES (?,?,?,?,?, 'CONFIRMED', ?, ?, ?, now(), ?, ?)",
+                        "status, strategy, scheduler_actor_no, scheduler_name, confirmed_at, qual_token, " +
+                        "certificate_no, note) " +
+                        "VALUES (?,?,?,?,?, 'CONFIRMED', ?, ?, ?, now(), ?, ?, ?)",
                 runNo, furnace.id(), recipeCode,
                 java.sql.Timestamp.from(start.toInstant()), java.sql.Timestamp.from(end.toInstant()),
                 spec.strategy() == null ? "MANUAL" : spec.strategy(),
-                actor.actorNo(), actor.displayName(), qualToken,
+                actor.actorNo(), actor.displayName(), qualToken, certificateNo,
                 note != null ? note : spec.note());
 
         Long runId = dao.jdbc().queryForObject("SELECT id FROM furnace_run WHERE run_no=?",
@@ -391,7 +400,7 @@ public class SchedulingService {
 
         var spec = new SchedulingDtos.ConfirmRunSpec(newFurnaceNo, req.newPlannedStart(),
                 (String) row.get("recipe_code"), lotNos, "MANUAL", "人工改排自 " + runNo);
-        List<String> newRunNos = confirmSpecs(List.of(spec), "人工改排: " + req.reason(), actor);
+        List<String> newRunNos = confirmSpecs(List.of(spec), "人工改排: " + req.reason(), actor, null);
         String newRunNo = newRunNos.get(0);
 
         dao.jdbc().update("UPDATE furnace_run SET replaced_by_run_no=? WHERE run_no=?", newRunNo, runNo);

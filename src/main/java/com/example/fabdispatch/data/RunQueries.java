@@ -57,6 +57,7 @@ public class RunQueries {
         m.put("completeReceiptNo", r.get("complete_receipt_no"));
         m.put("replacedByRunNo", r.get("replaced_by_run_no"));
         m.put("invalidReason", r.get("invalid_reason"));
+        m.put("certificateNo", r.get("certificate_no"));
         m.put("note", r.get("note"));
         m.put("lots", runLots(((Number) r.get("id")).longValue()));
         return m;

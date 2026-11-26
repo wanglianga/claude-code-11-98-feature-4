@@ -516,7 +516,7 @@ public class SchedulePlanner {
         if (includeMaintenance) {
             List<Map<String, Object>> mts = dao.jdbc().queryForList(
                     "SELECT start_at, end_at FROM maintenance_window " +
-                            "WHERE furnace_id=? AND status IN ('SCHEDULED','IN_PROGRESS')", furnaceId);
+                            "WHERE furnace_id=? AND status IN ('SCHEDULED','IN_PROGRESS','REOPENED')", furnaceId);
             for (Map<String, Object> m : mts) {
                 cal.add(Times.odt(m.get("start_at")), Times.odt(m.get("end_at")));
             }

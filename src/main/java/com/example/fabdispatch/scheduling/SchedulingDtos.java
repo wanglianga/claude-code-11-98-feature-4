@@ -1,5 +1,7 @@
 package com.example.fabdispatch.scheduling;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
+
 import java.time.OffsetDateTime;
 import java.util.List;
 
@@ -37,7 +39,10 @@ public final class SchedulingDtos {
             String trialNo,
             List<ConfirmRunSpec> runs,
             String idempotencyKey,
-            String note
+            String note,
+            // 维修后机台派工必须引用的有效放行凭证号；受限机台不传时自动解析当前有效凭证
+            @JsonAlias({"certNo", "releaseCertificateNo", "certificateNo"})
+            String certificateNo
     ) {
     }
 

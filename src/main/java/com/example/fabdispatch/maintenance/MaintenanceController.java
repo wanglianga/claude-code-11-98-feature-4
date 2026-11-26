@@ -2,6 +2,7 @@ package com.example.fabdispatch.maintenance;
 
 import com.example.fabdispatch.common.ActorContext;
 import com.example.fabdispatch.common.RequireRoles;
+import com.example.fabdispatch.recert.RecertDtos;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -15,7 +16,7 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 import java.util.Map;
 
-@Tag(name = "07-机台维护窗")
+@Tag(name = "07-机台维护窗 / 结清 / 重新打开")
 @RestController
 @RequestMapping("/api/maintenances")
 public class MaintenanceController {
@@ -42,10 +43,27 @@ public class MaintenanceController {
     public record StatusRequest(String status) {
     }
 
-    @Operation(summary = "维护单状态流转：SCHEDULED/IN_PROGRESS/COMPLETED/CANCELLED")
-    @RequireRoles({"SCHEDULER", "EQUIPMENT", "ADMIN"})
+    @Operation(summary = "维护单状态流转：SCHEDULED/IN_PROGRESS/COMPLETED/CANCELLED/REOPENED；"
+            + "结清(COMPLETED)后机台进入待校准，COMPLETED->IN_PROGRESS/REOPENED 会触发再认证失效")
+    @RequireRoles({"SCHEDULER", "EQUIPMENT", "ENGINEER", "ADMIN"})
     @PostMapping("/{maintNo}/status")
     public Map<String, Object> status(@PathVariable String maintNo, @RequestBody StatusRequest req) {
-        return maintenanceService.changeStatus(maintNo, req == null ? null : req.status());
+        return maintenanceService.changeStatus(maintNo, req == null ? null : req.status(), ActorContext.require());
+    }
+
+    @Operation(summary = "维护单结清：机台进入待校准并生成再认证办理单（含恢复时限）")
+    @RequireRoles({"EQUIPMENT", "ENGINEER", "SCHEDULER", "ADMIN"})
+    @PostMapping("/{maintNo}/settle")
+    public Map<String, Object> settle(@PathVariable String maintNo,
+                                       @RequestBody(required = false) RecertDtos.SettleMaintenanceRequest req) {
+        return maintenanceService.settle(maintNo, req, ActorContext.require());
+    }
+
+    @Operation(summary = "设备工程师重新打开维护单：旧校准凭证不可用于新开工，在制批次转质量待处置")
+    @RequireRoles({"EQUIPMENT", "ENGINEER", "SCHEDULER", "ADMIN"})
+    @PostMapping("/{maintNo}/reopen")
+    public Map<String, Object> reopen(@PathVariable String maintNo,
+                                       @RequestBody(required = false) RecertDtos.ReopenMaintenanceRequest req) {
+        return maintenanceService.reopen(maintNo, req, ActorContext.require());
     }
 }

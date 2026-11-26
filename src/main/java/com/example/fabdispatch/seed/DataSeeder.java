@@ -5,6 +5,7 @@ import com.example.fabdispatch.common.Ids;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.CommandLineRunner;
+import org.springframework.core.annotation.Order;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -12,8 +13,11 @@ import java.time.OffsetDateTime;
 
 /**
  * 首次启动写入虚构演示数据（幂等：已有 admin 账号则跳过）。
+ * 显式 @Order(10)：必须先于 recert.RecertReferenceSeeder(@Order(20)) 执行，
+ * 否则后者先写入 engineer 用户会让本类的“已有用户即跳过”误判，导致基础账号/数据缺失。
  */
 @Component
+@Order(10)
 public class DataSeeder implements CommandLineRunner {
 
     private static final Logger log = LoggerFactory.getLogger(DataSeeder.class);
@@ -30,9 +34,12 @@ public class DataSeeder implements CommandLineRunner {
 
     @Override
     public void run(String... args) {
-        Long userCount = jdbc.queryForObject("SELECT count(*) FROM app_user", Long.class);
+        // 以 admin 账号作为“基础种子已写入”的判据，而不是任意用户：
+        // 其它幂等种子（如再认证 engineer）可能先/后写入个别账号，但不应让基础数据整体跳过。
+        Long userCount = jdbc.queryForObject(
+                "SELECT count(*) FROM app_user WHERE username='admin'", Long.class);
         if (userCount != null && userCount > 0) {
-            log.info("种子数据已存在，跳过");
+            log.info("基础种子数据已存在，跳过");
             return;
         }
         log.info("写入虚构种子数据 ...");

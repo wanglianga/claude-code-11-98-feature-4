@@ -8,6 +8,7 @@ import com.example.fabdispatch.data.RunQueries;
 import com.example.fabdispatch.domain.Furnace;
 import com.example.fabdispatch.domain.Lot;
 import com.example.fabdispatch.domain.RouteStep;
+import com.example.fabdispatch.recert.RecertificationService;
 import com.example.fabdispatch.scheduling.SchedulingService;
 import com.example.fabdispatch.todo.TodoService;
 import org.springframework.stereotype.Service;
@@ -26,13 +27,16 @@ public class ExecutionService {
     private final RunQueries runQueries;
     private final TodoService todoService;
     private final com.example.fabdispatch.common.Ids ids;
+    private final RecertificationService recertification;
 
     public ExecutionService(MasterDataDao dao, RunQueries runQueries, TodoService todoService,
-                            com.example.fabdispatch.common.Ids ids) {
+                            com.example.fabdispatch.common.Ids ids,
+                            RecertificationService recertification) {
         this.dao = dao;
         this.runQueries = runQueries;
         this.todoService = todoService;
         this.ids = ids;
+        this.recertification = recertification;
     }
 
     public record ClaimRequest(String equipmentNo, String operatorName) {
@@ -150,6 +154,21 @@ public class ExecutionService {
                             + "，需先由设备领取（CLAIMED）且资格有效才能开工");
         }
 
+        // 0) 放行凭证复核：维修后机台必须引用仍有效的凭证；凭证因校准调整/维护重开失效则拒绝旧开工指令
+        String snapshotCert = run.get("certificate_no") == null ? null : String.valueOf(run.get("certificate_no"));
+        RecertificationService.CertCheck certCheck =
+                recertification.checkCertForStart(furnaceId, snapshotCert);
+        if (!certCheck.ok()) {
+            invalidate(run, certCheck.code(), "开工前放行凭证复核未过：" + certCheck.message());
+            String todoNo = todoService.record("CERTIFICATE_BLOCKED_START", "ERROR",
+                    "放行凭证无效，开工指令被拒绝",
+                    "炉次 " + runNo + "：" + certCheck.message()
+                            + "。旧炉次 INVALIDATED，未开工批次释放回 READY，须重新取得有效凭证并试排确认。",
+                    "RUN", runNo);
+            throw ApiException.conflict(certCheck.code(),
+                    certCheck.message() + "；旧开工指令已拒绝、炉次作废，请重新认证/试排确认（待办 " + todoNo + "）");
+        }
+
         List<Lot> lots = lockRunLots(((Number) run.get("id")).longValue());
 
         // 1) 当前资格的显式校验（给出精确原因）
@@ -172,7 +191,7 @@ public class ExecutionService {
 
         var mts = dao.jdbc().queryForList(
                 "SELECT maint_no FROM maintenance_window WHERE furnace_id=? " +
-                        "AND status IN ('SCHEDULED','IN_PROGRESS') AND start_at < ? AND end_at > ? LIMIT 1",
+                        "AND status IN ('SCHEDULED','IN_PROGRESS','REOPENED') AND start_at < ? AND end_at > ? LIMIT 1",
                 furnaceId, java.sql.Timestamp.from(actualEnd.toInstant()),
                 java.sql.Timestamp.from(actualStart.toInstant()));
         if (!mts.isEmpty()) {

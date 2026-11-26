@@ -15,7 +15,7 @@ import java.util.Map;
 @Tag(name = "04-设备执行：领取/开工回执/完工回执")
 @RestController
 @RequestMapping("/api/equipment")
-@RequireRoles({"EQUIPMENT", "ADMIN"})
+@RequireRoles({"EQUIPMENT", "ENGINEER", "EQUIPMENT_ENGINEER", "ADMIN"})
 public class EquipmentController {
 
     private final ExecutionService executionService;

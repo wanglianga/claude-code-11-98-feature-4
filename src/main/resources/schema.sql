@@ -319,3 +319,203 @@ CREATE TABLE IF NOT EXISTS reschedule_record (
     created_by        VARCHAR(128),
     created_at        TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
+
+-- ============================================================================
+-- 维修后再认证（Recertification）
+--   维护单结清 -> 机台待校准 -> 校准(固定一组参数修订, 形成校准修订) ->
+--   领用/投入验证片 -> 安排测试台轮次(每轮15分钟, 1~3片) -> 回执颗粒数/膜厚 ->
+--   同一校准状态下三片全部合格 -> 质量签发带失效条件的放行凭证 -> 派工引用有效凭证。
+--   调整参数(新校准修订)或重开维护单 => 旧验证结果/旧凭证全部不可用于新开工；
+--   已在运行的批次不抹掉，转质量待处置（IN_RUN_PAUSE hold）。
+-- 下列表均为新增；对既有表只做 ADD COLUMN IF NOT EXISTS 的增量变更。
+-- ============================================================================
+
+-- 炉管再认证状态轴：
+--   NOT_REQUIRED(未发生需再认证的结清维护, 默认, 不强制凭证) /
+--   PENDING_CALIBRATION / CALIBRATED / VERIFYING / AWAITING_CERT /
+--   CERTIFIED / MAINTENANCE_REOPENED / CERTIFICATE_REVOKED
+ALTER TABLE furnace ADD COLUMN IF NOT EXISTS recert_state   VARCHAR(32) NOT NULL DEFAULT 'NOT_REQUIRED';
+ALTER TABLE furnace ADD COLUMN IF NOT EXISTS active_case_no VARCHAR(64);
+
+-- 确认时刻引用/快照的放行凭证号；开工前再次复核其仍然有效
+ALTER TABLE furnace_run ADD COLUMN IF NOT EXISTS certificate_no VARCHAR(64);
+
+-- 维护单重新打开次数（结清后再开 +1）
+ALTER TABLE maintenance_window ADD COLUMN IF NOT EXISTS reopen_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE maintenance_window ADD COLUMN IF NOT EXISTS settled_at TIMESTAMPTZ;
+
+-- ----------------------------------------------------------------------------
+-- 测试台：每轮固定 15 分钟、每轮可同时测 1~3 片（capacity_slots=3）
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS test_bench (
+    id             BIGSERIAL PRIMARY KEY,
+    bench_no       VARCHAR(64)  NOT NULL UNIQUE,
+    name           VARCHAR(128) NOT NULL,
+    capacity_slots INTEGER      NOT NULL DEFAULT 3 CHECK (capacity_slots BETWEEN 1 AND 3),
+    round_minutes  INTEGER      NOT NULL DEFAULT 15 CHECK (round_minutes > 0),
+    enabled        BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at     TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+-- ----------------------------------------------------------------------------
+-- 验证片（单片管理，便于精确核对耗片 / 可再次送测范围）
+--   IN_STOCK -> ISSUED(领用未投入) -> TESTING(已投入, 不可回收) -> USED(结果核销)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS verify_wafer (
+    id          BIGSERIAL PRIMARY KEY,
+    wafer_no    VARCHAR(64)  NOT NULL UNIQUE,
+    wafer_type  VARCHAR(64)  NOT NULL DEFAULT 'VP-STD',
+    -- IN_STOCK / ISSUED / TESTING / USED
+    status      VARCHAR(16)  NOT NULL DEFAULT 'IN_STOCK',
+    furnace_no  VARCHAR(64),
+    case_no     VARCHAR(64),
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    issued_at   TIMESTAMPTZ,
+    invested_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_vwafer_status ON verify_wafer (status);
+CREATE INDEX IF NOT EXISTS idx_vwafer_case ON verify_wafer (case_no);
+
+-- ----------------------------------------------------------------------------
+-- 再认证办理单：一次“维护结清 -> 校准 -> 验证 -> 放行”的聚合
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS recert_case (
+    id                        BIGSERIAL PRIMARY KEY,
+    case_no                   VARCHAR(64)  NOT NULL UNIQUE,
+    furnace_id                BIGINT       NOT NULL REFERENCES furnace (id),
+    furnace_no                VARCHAR(64)  NOT NULL,
+    maint_no                  VARCHAR(64),
+    -- PENDING_CALIBRATION / CALIBRATED / VERIFYING / AWAITING_CERT / CERTIFIED /
+    -- REOPENED / CANCELLED
+    status                    VARCHAR(24)  NOT NULL DEFAULT 'PENDING_CALIBRATION',
+    status_reason             VARCHAR(1000),
+    recovery_limit_minutes    INTEGER      NOT NULL DEFAULT 120,
+    settled_at                TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    recovery_deadline_at      TIMESTAMPTZ,
+    current_calibration_id    BIGINT,
+    active_certificate_id     BIGINT,
+    created_by                VARCHAR(128),
+    created_at                TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    updated_at                TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_recert_case_furnace ON recert_case (furnace_id, id DESC);
+
+-- ----------------------------------------------------------------------------
+-- 校准记录 = 一个校准状态修订，固定一组参数修订（params_json 全量保存）。
+-- 同一炉管 revision_no 递增；新修订产生即把旧修订置 SUPERSEDED，其验证全部失效。
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS calibration (
+    id             BIGSERIAL PRIMARY KEY,
+    calibration_no VARCHAR(64)  NOT NULL UNIQUE,
+    case_id        BIGINT       NOT NULL REFERENCES recert_case (id),
+    furnace_id     BIGINT       NOT NULL REFERENCES furnace (id),
+    revision_no    INTEGER      NOT NULL,
+    params_json    TEXT         NOT NULL,
+    param_summary  VARCHAR(1000),
+    -- CURRENT / SUPERSEDED
+    status         VARCHAR(16)  NOT NULL DEFAULT 'CURRENT',
+    calibrated_by  VARCHAR(128),
+    calibrated_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    created_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    UNIQUE (furnace_id, revision_no)
+);
+
+-- ----------------------------------------------------------------------------
+-- 验证组：判定“同一校准状态下三片是否全部合格”的单位（目标 3 片）。
+--   OPEN/TESTING -> PASSED / FAILED；校准被调整 => INVALIDATED；取消 => CANCELLED
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS verification_set (
+    id                BIGSERIAL PRIMARY KEY,
+    set_no            VARCHAR(64)  NOT NULL UNIQUE,
+    case_id           BIGINT       NOT NULL REFERENCES recert_case (id),
+    furnace_id        BIGINT       NOT NULL REFERENCES furnace (id),
+    calibration_id    BIGINT       NOT NULL REFERENCES calibration (id),
+    strategy          VARCHAR(16)  NOT NULL DEFAULT 'SEQUENTIAL', -- PARALLEL / SEQUENTIAL
+    target_count      INTEGER      NOT NULL DEFAULT 3,
+    -- OPEN / TESTING / PASSED / FAILED / INVALIDATED / CANCELLED
+    status            VARCHAR(16)  NOT NULL DEFAULT 'OPEN',
+    verdict_json      TEXT,
+    fail_reason       VARCHAR(1000),
+    created_by        VARCHAR(128),
+    created_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    judged_at         TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_vset_calib ON verification_set (calibration_id);
+
+-- ----------------------------------------------------------------------------
+-- 测试台轮次：一轮固定时长（默认 15 分钟），含 1~3 个测试槽位（slot）。
+-- 状态 TESTING / COMPLETED / CANCELLED；已启动轮次即使业务取消也不删除，
+-- 其计划区间继续占用测试台。
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS test_round (
+    id                BIGSERIAL PRIMARY KEY,
+    round_no          VARCHAR(64)  NOT NULL UNIQUE,
+    set_id            BIGINT       NOT NULL REFERENCES verification_set (id),
+    case_id           BIGINT       NOT NULL REFERENCES recert_case (id),
+    bench_id          BIGINT       NOT NULL REFERENCES test_bench (id),
+    bench_no          VARCHAR(64)  NOT NULL,
+    round_index       INTEGER      NOT NULL DEFAULT 1,
+    round_minutes     INTEGER      NOT NULL DEFAULT 15,
+    planned_start     TIMESTAMPTZ  NOT NULL,
+    planned_end       TIMESTAMPTZ  NOT NULL,
+    -- TESTING / COMPLETED / CANCELLED
+    status            VARCHAR(16)  NOT NULL DEFAULT 'TESTING',
+    created_by        VARCHAR(128),
+    created_at        TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_tround_bench_time ON test_round (bench_id, planned_start);
+CREATE INDEX IF NOT EXISTS idx_tround_set ON test_round (set_id);
+
+-- ----------------------------------------------------------------------------
+-- 测试槽位 = 某片验证片在某轮中的位置与测量结果。
+-- result_receipt_no 唯一：同一结果回执重传只核销同一验证片一次。
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS test_slot (
+    id                  BIGSERIAL PRIMARY KEY,
+    slot_no             VARCHAR(64)  NOT NULL UNIQUE,
+    round_id            BIGINT       NOT NULL REFERENCES test_round (id),
+    set_id              BIGINT       NOT NULL REFERENCES verification_set (id),
+    wafer_id            BIGINT       NOT NULL REFERENCES verify_wafer (id),
+    wafer_no            VARCHAR(64)  NOT NULL,
+    slot_index          INTEGER      NOT NULL DEFAULT 1,
+    -- PLACED / RESULTED
+    status              VARCHAR(16)  NOT NULL DEFAULT 'PLACED',
+    particle_count      INTEGER,
+    thickness_nm        NUMERIC(7,3),
+    pass_flag           BOOLEAN,
+    result_receipt_no   VARCHAR(80)  UNIQUE,
+    result_by           VARCHAR(128),
+    result_at           TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    UNIQUE (round_id, slot_index),
+    UNIQUE (wafer_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tslot_set ON test_slot (set_id);
+
+-- ----------------------------------------------------------------------------
+-- 放行凭证（质量签发，带失效条件）。
+--   VALID / EXPIRED / REVOKED / INVALIDATED
+-- 校准调整或维护单重开都会把相关 VALID 凭证立即置 INVALIDATED。
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS release_certificate (
+    id                 BIGSERIAL PRIMARY KEY,
+    certificate_no     VARCHAR(64)  NOT NULL UNIQUE,
+    furnace_id         BIGINT       NOT NULL REFERENCES furnace (id),
+    furnace_no         VARCHAR(64)  NOT NULL,
+    case_id            BIGINT       REFERENCES recert_case (id),
+    calibration_id     BIGINT       REFERENCES calibration (id),
+    set_id             BIGINT       REFERENCES verification_set (id),
+    set_no             VARCHAR(64),
+    status             VARCHAR(16)  NOT NULL DEFAULT 'VALID',
+    valid_from         TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    expires_at         TIMESTAMPTZ  NOT NULL,
+    validity_minutes   BIGINT       NOT NULL DEFAULT 1440,
+    expiry_condition   VARCHAR(2000),
+    issued_by          VARCHAR(128),
+    issued_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    invalidated_at     TIMESTAMPTZ,
+    invalidated_by     VARCHAR(128),
+    invalid_reason     VARCHAR(1000),
+    created_at         TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_cert_furnace ON release_certificate (furnace_id, status);
